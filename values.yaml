@@ -1,0 +1,110 @@
+executor: "KubernetesExecutor"
+
+defaultAirflowRepository: apache/airflow
+defaultAirflowTag: "2.10.4"
+
+securityContexts:
+  pod:
+    runAsUser: 50000
+    fsGroup: 0
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  container:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+
+webserver:
+  defaultUser:
+    enabled: true
+    role: Admin
+    username: admin
+    email: admin@example.com
+    firstName: Admin
+    lastName: User
+    password: AirflowDemoPassword123!
+  service:
+    type: LoadBalancer
+    ports:
+      - name: airflow-ui
+        port: 8080
+        targetPort: 8080
+  extraVolumes:
+    - name: custom-dags
+      configMap:
+        name: airflow-dags-and-scripts
+  extraVolumeMounts:
+    - name: custom-dags
+      mountPath: /opt/airflow/dags/sensor_pipeline_dag.py
+      subPath: sensor_pipeline_dag.py
+      readOnly: true
+
+scheduler:
+  extraVolumes:
+    - name: custom-dags
+      configMap:
+        name: airflow-dags-and-scripts
+  extraVolumeMounts:
+    - name: custom-dags
+      mountPath: /opt/airflow/dags/sensor_pipeline_dag.py
+      subPath: sensor_pipeline_dag.py
+      readOnly: true
+
+workers:
+  extraVolumes:
+    - name: custom-dags
+      configMap:
+        name: airflow-dags-and-scripts
+  extraVolumeMounts:
+    - name: custom-dags
+      mountPath: /opt/airflow/dags/sensor_pipeline_dag.py
+      subPath: sensor_pipeline_dag.py
+      readOnly: true
+
+logs:
+  persistence:
+    enabled: false
+    storageClassName: "vsan-default-storage-policy"
+    size: 5Gi
+
+dags:
+  persistence:
+    enabled: false
+
+postgresql:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: bitnamilegacy/postgresql
+    tag: 16.6.0-debian-12-r2
+  primary:
+    persistence:
+      enabled: true
+      storageClass: "vsan-default-storage-policy"
+      size: 5Gi
+    podSecurityContext:
+      enabled: true
+      fsGroup: 1001
+      seccompProfile:
+        type: RuntimeDefault
+    containerSecurityContext:
+      enabled: true
+      runAsUser: 1001
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+
+# Disable unused components to save RAM
+flower:
+  enabled: true
+redis:
+  enabled: true
+triggerer:
+  enabled: true
+statsd:
+  enabled: false
+
