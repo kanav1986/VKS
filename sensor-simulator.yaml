@@ -1,0 +1,113 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sensor-sim-script
+  namespace: data-pipeline-demo
+data:
+  simulator.py: |
+    import os
+    import time
+    import json
+    import random
+    import urllib.request
+    from datetime import datetime, timezone
+
+    NIFI_URL = os.getenv("NIFI_URL", "http://10.139.13.144:8081/sensors")
+    INTERVAL_SEC = float(os.getenv("INTERVAL_SEC", "3600.0"))
+    DEVICES = os.getenv("DEVICES", "sensor-01,sensor-02,sensor-03,sensor-04,sensor-05").split(",")
+    USE_DECIMALS = os.getenv("USE_DECIMALS", "false").lower() == "true"
+
+    print(f"Posting sensor data (1-10) to {NIFI_URL} every {INTERVAL_SEC}s", flush=True)
+
+    while True:
+        device_id = random.choice(DEVICES).strip()
+
+        # Sensor reading in range 1-10 (weighted toward 2-7, occasional spikes 8-10)
+        base_val = random.choices(range(1, 11), weights=[5, 12, 18, 20, 18, 12, 8, 3, 2, 2])[0]
+        if USE_DECIMALS:
+            jitter = round(random.uniform(-0.4, 0.4), 1)
+            reading = min(10.0, max(1.0, round(base_val + jitter, 1)))
+        else:
+            reading = base_val
+
+        payload = {
+            "device_id": device_id,
+            "temperature": reading,
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            NIFI_URL,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                print(f"[{resp.status}] {payload}", flush=True)
+        except Exception as e:
+            print(f"[ERROR] {e} -> {payload}", flush=True)
+
+        time.sleep(INTERVAL_SEC)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sensor-simulator
+  namespace: data-pipeline-demo
+  labels:
+    app: sensor-simulator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sensor-simulator
+  template:
+    metadata:
+      labels:
+        app: sensor-simulator
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: simulator
+          image: python:3.12-slim
+          command: ["python", "/app/simulator.py"]
+          env:
+            - name: NIFI_URL
+              value: "http://10.139.13.144:8081/sensors"
+            - name: INTERVAL_SEC
+              value: "3600.0"
+            - name: DEVICES
+              value: "sensor-01,sensor-02,sensor-03,sensor-04,sensor-05"
+            # Set to "true" if you want 1-decimal values between 1.0 and 10.0
+            - name: USE_DECIMALS
+              value: "false"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL    
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+          volumeMounts:
+            - name: script
+              mountPath: /app
+      volumes:
+        - name: script
+          configMap:
+            name: sensor-sim-script

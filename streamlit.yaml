@@ -1,0 +1,198 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sensor-dashboard-app
+  namespace: data-pipeline-demo
+data:
+  app.py: |
+    import os
+    import pandas as pd
+    import s3fs
+    import streamlit as st
+
+    st.set_page_config(page_title="VKS Sensor Pipeline Graphs", layout="wide")
+    st.title("VKS Sensor Telemetry — MinIO Parquet Graphs")
+
+    MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "10.139.13.142:9000")
+    MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "admin")
+    MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "ChangeMe123!")
+    S3_PATH = os.getenv("S3_PATH", "sensor-data/aggregated").strip("/")
+
+    if st.button("Refresh Data from MinIO"):
+        st.cache_data.clear()
+
+    @st.cache_data(ttl=30)
+    def load_minio_parquet(s3_target: str):
+        fs = s3fs.S3FileSystem(
+            key=MINIO_ACCESS_KEY,
+            secret=MINIO_SECRET_KEY,
+            client_kwargs={"endpoint_url": MINIO_ENDPOINT},
+        )
+        all_files = fs.find(s3_target)
+        parquet_files = [f for f in all_files if f.endswith(".parquet")]
+
+        if not parquet_files:
+            bucket = s3_target.split("/")[0]
+            all_files = fs.find(bucket)
+            parquet_files = [f for f in all_files if f.endswith(".parquet")]
+
+        if not parquet_files:
+            return pd.DataFrame(), all_files
+
+        dfs = [pd.read_parquet(f"s3://{f}", filesystem=fs) for f in parquet_files]
+        return pd.concat(dfs, ignore_index=True), parquet_files
+
+    try:
+        df, found_files = load_minio_parquet(S3_PATH)
+    except Exception as e:
+        st.error(f"Error connecting to MinIO ({MINIO_ENDPOINT}): {e}")
+        st.stop()
+
+    if df.empty:
+        st.warning(f"No .parquet files found yet under s3://{S3_PATH}/.")
+        if found_files:
+            st.write("Objects currently in bucket:", found_files)
+        st.stop()
+
+    if "processed_at" in df.columns:
+        df["processed_at"] = pd.to_datetime(df["processed_at"])
+
+    st.caption(f"Loaded {len(df)} rows from {len(found_files)} Parquet file(s) in MinIO.")
+
+    devices = sorted(df["device_id"].dropna().unique().tolist())
+    selected_devices = st.multiselect("Filter by Device ID", options=devices, default=devices)
+    if selected_devices:
+        df = df[df["device_id"].isin(selected_devices)]
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Total Readings", int(df["reading_count"].sum()) if "reading_count" in df else len(df))
+    k2.metric("Overall Avg Temp (1-10)", round(float(df["avg_temperature"].mean()), 2) if "avg_temperature" in df else 0)
+    k3.metric("Peak Temp Recorded", round(float(df["max_temperature"].max()), 2) if "max_temperature" in df else round(float(df["avg_temperature"].max()), 2))
+
+    st.subheader("Average & Max Temperature by Device")
+    if {"avg_temperature", "max_temperature"}.issubset(df.columns):
+        by_device = df.groupby("device_id", as_index=True)[["avg_temperature", "max_temperature"]].mean()
+        st.bar_chart(by_device)
+    elif "avg_temperature" in df.columns:
+        st.bar_chart(df.groupby("device_id", as_index=True)["avg_temperature"].mean())
+
+    if "reading_count" in df.columns:
+        st.subheader("Reading Count by Device")
+        st.bar_chart(df.groupby("device_id", as_index=True)["reading_count"].sum())
+
+    if "processed_at" in df.columns:
+        st.subheader("Average Temperature Trend Over Runs")
+        trend_df = (
+            df.sort_values("processed_at")
+            .pivot_table(index="processed_at", columns="device_id", values="avg_temperature", aggfunc="mean")
+        )
+        st.line_chart(trend_df)
+
+    st.subheader("Aggregated Records from MinIO")
+    st.dataframe(
+        df.sort_values("processed_at", ascending=False) if "processed_at" in df.columns else df,
+        use_container_width=True,
+      )
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sensor-minio-dashboard
+  namespace: data-pipeline-demo
+  labels:
+    app: sensor-minio-dashboard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sensor-minio-dashboard
+  template:
+    metadata:
+      labels:
+        app: sensor-minio-dashboard
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dashboard
+          image: python:3.12-slim
+          env:
+            - name: MINIO_ENDPOINT
+              value: "http://demo-minio.minio.svc.cluster.local:9000"
+            - name: MINIO_ACCESS_KEY
+              value: "admin"
+            - name: MINIO_SECRET_KEY
+              value: "ChangeMe123!"
+            - name: S3_PATH
+              value: "sensor-data/aggregated"
+            - name: HOME
+              value: "/tmp"
+            - name: PIP_CACHE_DIR
+              value: "/tmp/pip-cache"
+            - name: XDG_CACHE_HOME
+              value: "/tmp/xdg"
+            - name: STREAMLIT_GLOBAL_DEVELOPMENT_MODE
+              value: "false"
+            - name: STREAMLIT_SERVER_HEADLESS
+              value: "true"
+            - name: STREAMLIT_SERVER_PORT
+              value: "8501"
+            - name: STREAMLIT_SERVER_ADDRESS
+              value: "0.0.0.0"   
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install --no-cache-dir --target=/tmp/pydeps streamlit pandas pyarrow s3fs &&
+              PYTHONPATH=/tmp/pydeps /tmp/pydeps/bin/streamlit run /app/app.py
+          ports:
+            - containerPort: 8501
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1.5Gi"
+          volumeMounts:
+            - name: app-code
+              mountPath: /app
+              readOnly: true
+            - name: tmp-vol
+              mountPath: /tmp
+      volumes:
+        - name: app-code
+          configMap:
+            name: sensor-dashboard-app
+        - name: tmp-vol
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sensor-minio-dashboard
+  namespace: data-pipeline-demo
+  labels:
+    app: sensor-minio-dashboard
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  selector:
+    app: sensor-minio-dashboard
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8501
+      protocol: TCP

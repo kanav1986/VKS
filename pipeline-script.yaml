@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airflow-dags-and-scripts
+  namespace: data-pipeline-demo
+data:
+  process_sensors.py: |
+    from pyspark.sql import SparkSession
+    from pyspark.sql.functions import avg, count, col, from_json
+    from pyspark.sql.types import DoubleType, StringType, StructType
+
+    spark = (
+        SparkSession.builder.appName("VKSSensorAggregation")
+        .config("spark.hadoop.fs.s3a.endpoint", "http://demo-minio.minio.svc.cluster.local:9000")
+        .config("spark.hadoop.fs.s3a.access.key", "admin")
+        .config("spark.hadoop.fs.s3a.secret.key", "ChangeMe123!")
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
+        .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+        .getOrCreate()
+    )
+
+    schema = (
+        StructType()
+        .add("device_id", StringType())
+        .add("temperature", DoubleType())
+        .add("timestamp", StringType())
+    )
+
+    raw_df = (
+        spark.read.format("kafka")
+        .option("kafka.bootstrap.servers", "kafka.data-pipeline-demo.svc.cluster.local:9092")
+        .option("subscribe", "sensor-events")
+        .option("startingOffsets", "earliest")
+        .load()
+    )
+
+    parsed_df = raw_df.select(
+        from_json(col("value").cast("string"), schema).alias("data")
+    ).select("data.*")
+
+    summary_df = parsed_df.groupBy("device_id").agg(
+        count("temperature").alias("reading_count"),
+        avg("temperature").alias("avg_temperature")
+    )
+
+    summary_df.show()
+    summary_df.write.mode("overwrite").parquet("s3a://sensor-data/aggregated/")
+    spark.stop()
+
+  sensor_pipeline_dag.py: |
+    from datetime import datetime, timedelta
+    from airflow import DAG
+    from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+    from kubernetes.client import models as k8s
+
+    default_args = {
+        "owner": "data-eng",
+        "retries": 1,
+        "retry_delay": timedelta(minutes=1),
+    }
+
+    with DAG(
+        dag_id="vks_end_to_end_sensor_pipeline",
+        default_args=default_args,
+        start_date=datetime(2026, 1, 1),
+        schedule="*/2 * * * *",
+        catchup=False,
+    ) as dag:
+
+        run_spark_job = KubernetesPodOperator(
+            task_id="run_spark_kafka_to_minio",
+            name="spark-sensor-etl",
+            namespace="data-pipeline-demo",
+            image="apache/spark:3.5.3",
+            cmds=["/opt/spark/bin/spark-submit"],
+            arguments=[
+                "--conf", "spark.jars.ivy=/tmp/.ivy2",
+                "--packages", "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3,org.apache.hadoop:hadoop-aws:3.3.4",
+                "/opt/scripts/process_sensors.py",
+            ],
+            volumes=[
+                k8s.V1Volume(
+                    name="scripts-vol",
+                    config_map=k8s.V1ConfigMapVolumeSource(name="airflow-dags-and-scripts"),
+                )
+            ],
+            volume_mounts=[
+                k8s.V1VolumeMount(
+                    name="scripts-vol",
+                    mount_path="/opt/scripts",
+                    read_only=True,
+                )
+            ],
+            security_context=k8s.V1PodSecurityContext(
+                run_as_user=185,
+                run_as_group=185,
+                fs_group=185,
+                run_as_non_root=True,
+                seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
+            ),
+            container_security_context=k8s.V1SecurityContext(
+                allow_privilege_escalation=False,
+                capabilities=k8s.V1Capabilities(drop=["ALL"]),
+            ),
+            get_logs=True,
+            is_delete_operator_pod=True,
+        )
+

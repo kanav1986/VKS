@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nifi
+  namespace: data-pipeline-demo
+spec:
+  type: LoadBalancer
+  selector:
+    app: nifi
+  ports:
+    - name: https-ui
+      port: 8443
+      targetPort: 8443
+    - name: http-ingest
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nifi
+  namespace: data-pipeline-demo
+spec:
+  serviceName: nifi
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nifi
+  template:
+    metadata:
+      labels:
+        app: nifi
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nifi
+          image: apache/nifi:1.28.1
+          ports:
+            - containerPort: 8443
+              name: https-ui
+            - containerPort: 8081
+              name: http-ingest
+          env:
+            - name: SINGLE_USER_CREDENTIALS_USERNAME
+              value: "admin"
+            - name: SINGLE_USER_CREDENTIALS_PASSWORD
+              value: "NifiDemoPassword123!"
+            - name: NIFI_WEB_HTTPS_PORT
+              value: "8443"
+            - name: NIFI_WEB_PROXY_HOST
+              value: "10.139.13.144:8443"
+            - name: NIFI_WEB_HTTPS_HOST
+              value: "0.0.0.0"  
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 1000m
+              memory: 4Gi
+            limits:
+              cpu: 2000m
+              memory: 5Gi
+          volumeMounts:
+            - name: nifi-data
+              mountPath: /opt/nifi/nifi-current/data
+  volumeClaimTemplates:
+    - metadata:
+        name: nifi-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: "vsan-default-storage-policy"
+        resources:
+          requests:
+            storage: 15Gi
+
